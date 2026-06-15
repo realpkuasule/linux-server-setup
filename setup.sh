@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # Linux 服务器初始化设置脚本
-# 用途：全新或已有 Ubuntu/Debian 服务器的 SSH + Claude Code 配置
+# 用途：全新或已有 Ubuntu/Debian 服务器的 SSH + Claude Code + 断电重启配置
 # 用法：curl -fsSL <raw-github-url> | sudo bash
 #      或 wget -qO- <raw-github-url> | sudo bash
 # =============================================================================
@@ -40,7 +40,7 @@ echo ""
 # =========================================
 # 1. 安装 & 配置 OpenSSH Server
 # =========================================
-info "Step 1/3: 配置 SSH 服务"
+info "Step 1/4: 配置 SSH 服务"
 
 info "  更新软件包列表..."
 apt-get update -qq
@@ -92,7 +92,7 @@ ok "SSH 配置完成"
 # 3. 写入 SSH 公钥
 # =========================================
 echo ""
-info "Step 2/3: 写入 SSH 公钥"
+info "Step 2/4: 写入 SSH 公钥"
 
 # 找到目标用户：如果是通过 sudo 运行的，SUDO_USER 是原始用户
 TARGET_USER="${SUDO_USER:-root}"
@@ -132,7 +132,7 @@ fi
 # 4. 写入 Claude Code 配置
 # =========================================
 echo ""
-info "Step 3/3: 写入 Claude Code 配置"
+info "Step 3/4: 写入 Claude Code 配置"
 
 mkdir -p "${CLAUDE_CONFIG_DIR}"
 
@@ -165,7 +165,91 @@ chmod 644 "${CLAUDE_CONFIG_FILE}"
 ok "Claude Code 配置已写入 ${CLAUDE_CONFIG_FILE}"
 
 # =========================================
-# 5. 显示网络信息
+# 5. 配置断电 / 异常自动重启
+# =========================================
+echo ""
+info "Step 4/4: 配置断电自动重启"
+
+# --- 5.1 内核 panic 自动重启 ---
+# 系统 kernel panic 后 5 秒自动重启，避免卡死
+PANIC_CONF="/etc/sysctl.d/99-reboot-on-panic.conf"
+if [[ ! -f "${PANIC_CONF}" ]]; then
+    cat > "${PANIC_CONF}" << 'PANIC_EOF'
+# 内核 panic 后 5 秒自动重启
+kernel.panic = 5
+# 内核 oops 后也触发 panic（更严格）
+kernel.panic_on_oops = 1
+# soft lockup 检测（120 秒无响应触发 panic）
+kernel.softlockup_panic = 1
+PANIC_EOF
+    sysctl --system >/dev/null 2>&1
+    ok "内核 panic 自动重启已配置 (5s)"
+else
+    ok "内核 panic 配置已存在，跳过"
+fi
+
+# --- 5.2 GRUB: 异常关机后不卡启动菜单 ---
+# recordfail 超时：上次异常关机时 GRUB 不再无限等待
+if grep -q '^GRUB_RECORDFAIL_TIMEOUT=' /etc/default/grub 2>/dev/null; then
+    sed -i 's/^GRUB_RECORDFAIL_TIMEOUT=.*/GRUB_RECORDFAIL_TIMEOUT=5/' /etc/default/grub
+else
+    echo 'GRUB_RECORDFAIL_TIMEOUT=5' >> /etc/default/grub
+fi
+
+# 确保正常启动的超时也很短（可选）
+if ! grep -q '^GRUB_TIMEOUT=' /etc/default/grub 2>/dev/null; then
+    echo 'GRUB_TIMEOUT=3' >> /etc/default/grub
+fi
+
+# --- 5.3 内核启动参数: panic=5 ---
+GRUB_CFG_DIR="/etc/default/grub.d"
+mkdir -p "${GRUB_CFG_DIR}"
+
+if [[ ! -f "${GRUB_CFG_DIR}/auto-reboot.cfg" ]]; then
+    cat > "${GRUB_CFG_DIR}/auto-reboot.cfg" << 'GRUB_EOF'
+# 内核启动参数：panic 后 5 秒自动重启
+GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX} panic=5"
+GRUB_EOF
+    update-grub >/dev/null 2>&1 || update-grub2 >/dev/null 2>&1 || true
+    ok "GRUB 内核 panic 参数已添加 (panic=5)"
+else
+    ok "GRUB 内核 panic 参数已存在，跳过"
+fi
+
+ok "GRUB 启动超时已配置 (recordfail=5s, timeout=3s)"
+
+# --- 5.4 硬件看门狗 (Hardware Watchdog) ---
+# 如果检测到 /dev/watchdog 设备，配置 systemd 启用硬件看门狗
+if [[ -c /dev/watchdog ]]; then
+    # 修改 systemd 配置启用 RuntimeWatchdogSec
+    SYSTEMD_CONF="/etc/systemd/system.conf"
+    if grep -q '^#\?RuntimeWatchdogSec=' "${SYSTEMD_CONF}" 2>/dev/null; then
+        sed -i 's/^#\?RuntimeWatchdogSec=.*/RuntimeWatchdogSec=30/' "${SYSTEMD_CONF}"
+    else
+        echo 'RuntimeWatchdogSec=30' >> "${SYSTEMD_CONF}"
+    fi
+    # 重启时也启用 watchdog
+    if grep -q '^#\?RebootWatchdogSec=' "${SYSTEMD_CONF}" 2>/dev/null; then
+        sed -i 's/^#\?RebootWatchdogSec=.*/RebootWatchdogSec=2min/' "${SYSTEMD_CONF}"
+    else
+        echo 'RebootWatchdogSec=2min' >> "${SYSTEMD_CONF}"
+    fi
+    ok "硬件看门狗已启用 (/dev/watchdog, RuntimeWatchdogSec=30s)"
+else
+    info "未检测到 /dev/watchdog，跳过硬件看门狗配置"
+    info "（虚拟机通常无硬件看门狗，物理服务器建议在 BIOS 中启用）"
+fi
+
+# --- 5.5 提醒：BIOS 上电自启 ---
+echo ""
+info "⚠️  BIOS 配置提醒（需手动操作）："
+info "   进入服务器 BIOS → 电源管理 → 'Restore on AC Power Loss' 设为 'Power On'"
+info "   这样才能保证物理断电恢复后服务器自动开机"
+
+ok "断电自动重启配置完成"
+
+# =========================================
+# 显示网络信息
 # =========================================
 echo ""
 echo "============================================"
